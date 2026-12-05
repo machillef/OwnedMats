@@ -56,12 +56,12 @@ function ns.GetUnitPrice(itemID)
   local vendorPrice = Auctionator.API.v1.GetVendorPriceByItemID(CALLER_ID, itemID)
   local auctionPrice = Auctionator.API.v1.GetAuctionPriceByItemID(CALLER_ID, itemID)
 
-  local unitPrice = vendorPrice or auctionPrice
-  if vendorPrice and auctionPrice and vendorPrice > 5 * auctionPrice then
-    unitPrice = auctionPrice
+  -- Cheaper source wins: a cached vendor price (e.g. a 50g Arcane Crystal) must not
+  -- hide a cheaper AH listing
+  if vendorPrice and auctionPrice then
+    return math.min(vendorPrice, auctionPrice)
   end
-
-  return unitPrice or 0
+  return vendorPrice or auctionPrice or 0
 end
 
 local function IsBasicReagentSlot(reagentSlotSchematic)
