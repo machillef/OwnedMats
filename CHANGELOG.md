@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **Scan AH** shows its progress (item X / Y) in the Best Crafts footer. Auctionator draws it in its Shopping tab, which the Best Crafts window covers.
+
 ## [1.2.2] - 2026-12-05
 
 ### Fixed

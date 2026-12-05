@@ -13,6 +13,7 @@ local allEntries = {}
 local filteredEntries = {}
 local scrollOffset = 0
 local liveScanRequestID = 0
+local liveScanRunning = false
 local scanStats = { scanned = 0, priced = 0, profName = "Profession", updatedAt = "", statusNote = nil }
 
 -- English names of the items that teach recipes, per profession ("Pattern: Mooncloth Robe")
@@ -606,8 +607,10 @@ local function TriggerLiveAHScan()
     scanStats.statusNote = string.format("|cff66d9efScanning %d items live on AH via Auctionator...|r", #searchNames)
     RenderRows()
 
+    liveScanRunning = true
     local ok, err = pcall(Auctionator.API.v1.MultiSearchExact, "Best Crafts", searchNames)
     if not ok then
+      liveScanRunning = false
       scanStats.statusNote = "|cffff6644AH scan failed: " .. tostring(err) .. "|r"
       RenderRows()
     end
@@ -933,6 +936,7 @@ end
 
 function ns.HideScannerWindow()
   liveScanRequestID = liveScanRequestID + 1
+  liveScanRunning = false
   if scannerFrame and scannerFrame:IsShown() then
     scannerFrame:Hide()
   end
@@ -1005,3 +1009,25 @@ ahEventFrame:SetScript("OnEvent", function(_, event, added)
     CaptureRecipeItems(C_AuctionHouse.GetBrowseResults())
   end
 end)
+
+-- Auctionator draws the scan progress in its Shopping tab, which our window covers,
+-- so mirror it in the footer while our Scan AH runs.
+local shoppingEvents = Auctionator.Shopping and Auctionator.Shopping.Tab and Auctionator.Shopping.Tab.Events
+if Auctionator.EventBus and shoppingEvents and shoppingEvents.SearchIncrementalUpdate and shoppingEvents.SearchEnd then
+  Auctionator.EventBus:Register({
+    ReceiveEvent = function(_, eventName, _, total, current)
+      if not liveScanRunning then
+        return
+      end
+      if eventName == shoppingEvents.SearchEnd then
+        liveScanRunning = false
+        scanStats.statusNote = nil
+      else
+        scanStats.statusNote = string.format("|cff66d9efScanning AH: item %d / %d...|r", current, total)
+      end
+      if scannerFrame and scannerFrame:IsShown() then
+        RenderRows()
+      end
+    end,
+  }, { shoppingEvents.SearchIncrementalUpdate, shoppingEvents.SearchEnd })
+end
