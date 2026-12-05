@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.2.2] - 2026-12-05
+
+### Fixed
+- Reagents with a cached vendor price now use the cheaper of the vendor and AH price. A 50g vendor price for Arcane Crystal hid its ~15g AH price and made Transmute: Arcanite look like a loss.
+
 ## [1.2.1] - 2026-11-23
 
 ### Changed
