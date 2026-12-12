@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.3] - 2026-12-12
+
+### Changed
+- **Best Crafts** reuses bag counts and material prices within each scan. Switching between Have Mats, Ready Only and All Recipes now filters the existing results immediately.
+
+### Fixed
+- **Scan AH** shows its progress (item X / Y) in the Best Crafts footer. Progress stays visible while prices update, and each progress update redraws only the footer.
+- **Ready Only** checks for enchanting vellum in both the list and live searches. Switching filters picks up pending bag changes immediately.
+- **Not Learned** can search for recipe items by name even when the game has no reagent data for any matching recipe.
+- Best Crafts explains when the profit filter hides all matches, keeps tooltip ages in sync with prices and confirms searches when Auctionator cannot report progress.
+
 ## [1.2.2] - 2026-12-05
 
 ### Fixed
