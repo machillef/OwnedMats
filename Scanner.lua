@@ -12,6 +12,7 @@ local scannerFrame = nil
 local allEntries = {}
 local filteredEntries = {}
 local scrollOffset = 0
+local refreshPending = false
 local liveScan
 local shoppingEvents = Auctionator.Shopping and Auctionator.Shopping.Tab and Auctionator.Shopping.Tab.Events
 local canTrackProgress = Auctionator.EventBus and shoppingEvents
@@ -119,6 +120,7 @@ local function VisitRecipes(unlearned, visit)
 end
 
 local function ScanRecipes()
+  refreshPending = false
   allEntries = {}
   recipeItemNameToID = {}
   scanStats.scanned = 0
@@ -146,6 +148,7 @@ local function ScanRecipes()
       return
     end
     entry.recipeInfo = info
+    entry.age = ns.GetPriceAge(entry.output)
     entry.name = info.name or ("Recipe #" .. id)
     entry.icon = info.icon or schematic.icon
     entry.cashProfit = ns.CalculateProfit(entry.ahPrice, entry.missingCost, entry.outputCount)
@@ -165,13 +168,16 @@ end
 
 local function ApplyFilterAndSort()
   local db = ns.GetDB()
+  local excludedByProfit = false
   filteredEntries = {}
 
   for _, entry in ipairs(allEntries) do
     local matches = (db.filterMode ~= "have" or entry.hasAnyMat)
       and (db.filterMode ~= "ready" or entry.isReady)
     local profitable = not entry.hasUnknownFullPrice and entry.trueProfit > 0
-    if matches and (not db.onlyTrueProfit or profitable) then
+    if matches and db.onlyTrueProfit and not profitable then
+      excludedByProfit = true
+    elseif matches then
       table.insert(filteredEntries, entry)
     end
   end
@@ -198,6 +204,7 @@ local function ApplyFilterAndSort()
       return va < vb
     end
   end)
+  return excludedByProfit
 end
 
 local function ShowRowTooltip(row, entry)
@@ -221,7 +228,7 @@ local function ShowRowTooltip(row, entry)
   GameTooltip:AddDoubleLine("Price of missing mats:", ns.FormatMoney(entry.missingCost), 0.4, 0.85, 0.94, 1, 0.72, 0.3)
   GameTooltip:AddDoubleLine("Cash Profit:", ns.FormatSignedMoney(entry.cashProfit, GREEN_FONT_COLOR), 0.4, 0.85, 0.94, 1, 1, 1)
   GameTooltip:AddDoubleLine("True Profit (all mats):", ns.FormatSignedMoney(entry.trueProfit, WHITE_FONT_COLOR), 0.85, 0.85, 0.85, 1, 1, 1)
-  GameTooltip:AddDoubleLine("AH Price Age:", FormatPriceAge(ns.GetPriceAge(entry.output)), 0.75, 0.75, 0.75, 1, 1, 1)
+  GameTooltip:AddDoubleLine("AH Price Age:", FormatPriceAge(entry.age), 0.75, 0.75, 0.75, 1, 1, 1)
 
   if entry.recipeItemName then
     GameTooltip:AddLine(" ")
@@ -415,7 +422,7 @@ local function UpdateFooter(note)
 end
 
 local function RenderList()
-  ApplyFilterAndSort()
+  local excludedByProfit = ApplyFilterAndSort()
   RenderRows()
   if #filteredEntries == 0 then
     local mode = ns.GetDB().filterMode
@@ -423,6 +430,8 @@ local function RenderList()
       scannerFrame.emptyText:SetText("No AH prices yet for recipes you have not learned.\nOpen the Auction House and click 'Scan AH'.")
     elseif scanStats.priced == 0 then
       scannerFrame.emptyText:SetText("No Auctionator prices found for learned recipes.\nRun an Auctionator Scan at the Auction House first.")
+    elseif excludedByProfit then
+      scannerFrame.emptyText:SetText("No matching recipes have a known positive profit.\nTurn off 'Profit > 0 only' to see them.")
     elseif mode == "have" then
       scannerFrame.emptyText:SetText("No priced recipes match materials currently in your bags.\nClick 'All Recipes' to view every profitable craft.")
     elseif mode == "ready" then
@@ -489,8 +498,8 @@ local function TriggerLiveAHScan()
     end
     -- Only these filters depend on bags. Never require a price to search for one.
     if mode == "have" or mode == "ready" then
-      local cost = ns.CalculateCosts(schematic, nil, items)
-      if cost.ownedUnits == 0 or (mode == "ready" and cost.ownedUnits < cost.totalUnits) then
+      local cost = ns.CalculateCosts(schematic, nil, items, info.isEnchantingRecipe)
+      if not cost.hasAnyMat or (mode == "ready" and not cost.isReady) then
         return
       end
     end
@@ -509,7 +518,7 @@ local function TriggerLiveAHScan()
     end
   end)
 
-  if #itemsToLoad == 0 then
+  if #itemsToLoad == 0 and #recipeItemNames == 0 then
     FullRescanAndRender()
     UpdateFooter("No matching recipes to scan in current filter.")
     return
@@ -518,9 +527,8 @@ local function TriggerLiveAHScan()
   -- Identity also cancels pending item loads when a newer scan replaces this one.
   local request = { phase = "loading" }
   liveScan = request
-  UpdateFooter(string.format("|cff66d9efPreparing live AH scan for %d items...|r", #itemsToLoad))
 
-  continuableContainer:ContinueOnLoad(function()
+  local function StartSearch()
     if liveScan ~= request then
       return
     end
@@ -566,10 +574,18 @@ local function TriggerLiveAHScan()
       UpdateFooter("|cffff6644AH scan failed: " .. tostring(err) .. "|r")
     elseif not canTrackProgress then
       liveScan = nil
+      UpdateFooter("Search sent to Auctionator.")
     else
       request.phase = "running"
     end
-  end)
+  end
+
+  if #itemsToLoad == 0 then
+    StartSearch()
+  else
+    UpdateFooter(string.format("|cff66d9efPreparing live AH scan for %d items...|r", #itemsToLoad))
+    continuableContainer:ContinueOnLoad(StartSearch)
+  end
 end
 
 local function CreateFilterButton(parent, label, mode, width)
@@ -587,7 +603,7 @@ local function CreateFilterButton(parent, label, mode, width)
     end
     db.filterMode = mode
     scrollOffset = 0
-    if changeTab then
+    if changeTab or refreshPending then
       ScanRecipes()
     end
     RenderList()
@@ -887,13 +903,15 @@ function ns.UpdateScannerAHState()
 end
 
 -- Bag events, auction prices and newly identified recipes often arrive together.
-local refreshPending = false
 function ns.ScheduleScannerRefresh()
   if refreshPending or not scannerFrame or not scannerFrame:IsShown() then
     return
   end
   refreshPending = true
   C_Timer.After(0.2, function()
+    if not refreshPending then
+      return
+    end
     refreshPending = false
     if scannerFrame:IsShown() then
       ns.UpdateScannerAHState()

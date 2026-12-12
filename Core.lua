@@ -103,7 +103,7 @@ end
 
 -- Live search filters supply only GetBagCount. No prices or breakdown are
 -- needed to decide whether a recipe matches the current inventory.
-function ns.CalculateCosts(schematic, transaction, items)
+function ns.CalculateCosts(schematic, transaction, items, isScroll)
   items = items or ns
   local remaining = {}
   local cost = {
@@ -152,6 +152,11 @@ function ns.CalculateCosts(schematic, transaction, items)
       end
     end
   end
+  -- Vellum is required for a scroll even when its vendor price is unknown.
+  local vellum = isScroll and Auctionator.Constants and Auctionator.Constants.EnchantingVellumID
+  cost.missingVellum = vellum and items.GetBagCount(vellum) < 1
+  cost.hasAnyMat = cost.ownedUnits > 0
+  cost.isReady = cost.hasAnyMat and cost.ownedUnits >= cost.totalUnits and not cost.missingVellum
   return cost
 end
 
@@ -240,12 +245,10 @@ function ns.EvaluateRecipe(info, schematic, transaction, items)
     return
   end
 
-  local cost = ns.CalculateCosts(schematic, transaction, items)
+  local cost = ns.CalculateCosts(schematic, transaction, items, info.isEnchantingRecipe and output ~= nil)
   cost.output = output
   cost.ahPrice = price
   cost.outputCount = schematic.quantityMin or 1
-  cost.hasAnyMat = cost.ownedUnits > 0
-  cost.isReady = cost.totalUnits > 0 and cost.ownedUnits >= cost.totalUnits
 
   local vellum = Auctionator.Constants and Auctionator.Constants.EnchantingVellumID
   if info.isEnchantingRecipe and output and vellum then
@@ -255,9 +258,8 @@ function ns.EvaluateRecipe(info, schematic, transaction, items)
     end
     if vendor > 0 then
       cost.fullCost = cost.fullCost + vendor
-      if (items or ns).GetBagCount(vellum) < 1 then
+      if cost.missingVellum then
         cost.missingCost = cost.missingCost + vendor
-        cost.isReady = false
       end
     end
   end
