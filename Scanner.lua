@@ -12,9 +12,12 @@ local scannerFrame = nil
 local allEntries = {}
 local filteredEntries = {}
 local scrollOffset = 0
-local liveScanRequestID = 0
-local liveScanRunning = false
-local scanStats = { scanned = 0, priced = 0, profName = "Profession", updatedAt = "", statusNote = nil }
+local refreshPending = false
+local liveScan
+local shoppingEvents = Auctionator.Shopping and Auctionator.Shopping.Tab and Auctionator.Shopping.Tab.Events
+local canTrackProgress = Auctionator.EventBus and shoppingEvents
+  and shoppingEvents.SearchIncrementalUpdate and shoppingEvents.SearchEnd
+local scanStats = { scanned = 0, priced = 0, profName = "Profession", updatedAt = "" }
 
 -- English names of the items that teach recipes, per profession ("Pattern: Mooncloth Robe")
 local RECIPE_ITEM_PREFIX = {
@@ -25,24 +28,15 @@ local RECIPE_ITEM_PREFIX = {
 -- "Pattern: Mooncloth Robe" -> recipeID, for every unlearned recipe of the last scan
 local recipeItemNameToID = {}
 
-local function IsUnlearnedMode()
-  return ns.GetDB().filterMode == "unlearned"
-end
-
-local function RecipeItemName(recipeName)
-  return (RECIPE_ITEM_PREFIX[scanStats.profName] or "Recipe") .. ": " .. recipeName
-end
-
 -- itemID of the item that teaches recipeID, from the saved cache or the client's item cache
-local function ResolveRecipeItemID(recipeID, itemName)
-  local db = ns.GetDB()
-  if db.recipeItems[recipeID] then
-    return db.recipeItems[recipeID]
+local function ResolveRecipeItemID(recipeItems, recipeID, itemName)
+  if recipeItems[recipeID] then
+    return recipeItems[recipeID]
   end
   local link = select(2, C_Item.GetItemInfo(itemName))
   local itemID = link and C_Item.GetItemInfoInstant(link)
   if itemID then
-    db.recipeItems[recipeID] = itemID
+    recipeItems[recipeID] = itemID
   end
   return itemID
 end
@@ -87,111 +81,103 @@ local function GetCurrentProfessionName()
   return "Profession"
 end
 
-local function ScanRecipes()
-  allEntries = {}
-  recipeItemNameToID = {}
-  scanStats.scanned = 0
-  scanStats.priced = 0
-  scanStats.profName = GetCurrentProfessionName()
-  scanStats.updatedAt = date("%H:%M:%S")
-  local wantLearned = not IsUnlearnedMode()
+-- Cache raw reads only for the duration of one pass, including zeroes.
+local function CacheByItemID(read)
+  local values = {}
+  return function(id)
+    if values[id] == nil then
+      values[id] = read(id)
+    end
+    return values[id]
+  end
+end
 
+-- Both passes need unpriced recipes. A missing schematic must still count in
+-- the footer and its teaching item can still be found by name.
+local function VisitRecipes(unlearned, visit)
   local T = C_TradeSkillUI
   if not (T and T.GetAllRecipeIDs and T.GetRecipeInfo and T.GetRecipeSchematic) then
     return
   end
-
   local ids = T.GetAllRecipeIDs()
   if type(ids) ~= "table" then
     return
   end
-
-  for _, recipeID in ipairs(ids) do
-    local recipeInfo = T.GetRecipeInfo(recipeID)
-    if type(recipeInfo) == "table" and (recipeInfo.learned == true) == wantLearned then
-      scanStats.scanned = scanStats.scanned + 1
-
-      local recipeItemName, recipeItemID, recipeCost
-      if not wantLearned and recipeInfo.name then
-        recipeItemName = RecipeItemName(recipeInfo.name)
-        recipeItemNameToID[recipeItemName] = recipeID
-        recipeItemID = ResolveRecipeItemID(recipeID, recipeItemName)
-        recipeCost = recipeItemID and ns.GetUnitPrice(recipeItemID) or 0
+  local wantLearned = not unlearned
+  local prefix = (RECIPE_ITEM_PREFIX[scanStats.profName] or "Recipe") .. ": "
+  for _, id in ipairs(ids) do
+    local info = T.GetRecipeInfo(id)
+    if type(info) == "table" and (info.learned == true) == wantLearned then
+      local ok, schematic = pcall(T.GetRecipeSchematic, id, false)
+      local slots = ok and type(schematic) == "table" and schematic.reagentSlotSchematics
+      if not slots or #slots == 0 then
+        schematic = nil
       end
-
-      local ok, recipeSchematic = pcall(T.GetRecipeSchematic, recipeID, false)
-      if ok and type(recipeSchematic) == "table" and recipeSchematic.reagentSlotSchematics and #recipeSchematic.reagentSlotSchematics > 0 then
-        local currentAH, age, anyPrice, exact, extraMissingCost, extraFullCost = ns.GetOutputAHInfo(recipeInfo, recipeSchematic, nil)
-        if currentAH and currentAH > 0 then
-          scanStats.priced = scanStats.priced + 1
-
-          local missingCost, fullCost, breakdown, ownedUnits, totalUnits, hasUnknownMissingPrice, hasUnknownFullPrice = ns.CalculateCosts(recipeSchematic, nil)
-          local effectiveMissing = missingCost + (extraMissingCost or 0)
-          local effectiveFull = fullCost + (extraFullCost or 0)
-          local count = recipeSchematic.quantityMin or 1
-          local cashProfit = ns.CalculateProfit(currentAH, effectiveMissing, count)
-          local trueProfit = ns.CalculateProfit(currentAH, effectiveFull, count)
-
-          local hasAnyMat = ownedUnits > 0
-          local isReady = (totalUnits > 0 and ownedUnits >= totalUnits and (extraMissingCost or 0) == 0)
-
-          -- Unknown recipe cost / no profit sort last: math.huge
-          if recipeCost == 0 then
-            recipeCost = math.huge
-          end
-          local payback = math.huge
-          if recipeCost and recipeCost ~= math.huge and trueProfit > 0 and not hasUnknownFullPrice then
-            payback = math.ceil(recipeCost / trueProfit)
-          end
-
-          table.insert(allEntries, {
-            recipeItemName = recipeItemName,
-            recipeItemID = recipeItemID,
-            recipeCost = recipeCost or math.huge,
-            payback = payback,
-            recipeID = recipeID,
-            recipeInfo = recipeInfo,
-            name = recipeInfo.name or ("Recipe #" .. tostring(recipeID)),
-            icon = recipeInfo.icon or recipeSchematic.icon,
-            outputCount = count,
-            ahPrice = currentAH,
-            age = age,
-            exact = exact,
-            missingCost = effectiveMissing,
-            fullCost = effectiveFull,
-            cashProfit = cashProfit,
-            trueProfit = trueProfit,
-            ownedUnits = ownedUnits,
-            totalUnits = totalUnits,
-            hasAnyMat = hasAnyMat,
-            isReady = isReady,
-            hasUnknownMissingPrice = hasUnknownMissingPrice,
-            hasUnknownFullPrice = hasUnknownFullPrice,
-            breakdown = breakdown,
-          })
-        end
-      end
+      local itemName = unlearned and info.name and (prefix .. info.name) or nil
+      visit(id, info, schematic, itemName)
     end
   end
 end
 
+local function ScanRecipes()
+  refreshPending = false
+  allEntries = {}
+  recipeItemNameToID = {}
+  scanStats.scanned = 0
+  scanStats.profName = GetCurrentProfessionName()
+  scanStats.updatedAt = date("%H:%M:%S")
+  local db = ns.GetDB()
+  local items = {
+    GetBagCount = CacheByItemID(ns.GetBagCount),
+    GetUnitPrice = CacheByItemID(ns.GetUnitPrice),
+  }
+
+  VisitRecipes(db.filterMode == "unlearned", function(id, info, schematic, itemName)
+    scanStats.scanned = scanStats.scanned + 1
+    local itemID
+    if itemName then
+      recipeItemNameToID[itemName] = id
+      itemID = ResolveRecipeItemID(db.recipeItems, id, itemName)
+    end
+    if not schematic then
+      return
+    end
+
+    local entry = ns.EvaluateRecipe(info, schematic, nil, items)
+    if not entry then
+      return
+    end
+    entry.recipeInfo = info
+    entry.age = ns.GetPriceAge(entry.output)
+    entry.name = info.name or ("Recipe #" .. id)
+    entry.icon = info.icon or schematic.icon
+    entry.cashProfit = ns.CalculateProfit(entry.ahPrice, entry.missingCost, entry.outputCount)
+    entry.trueProfit = ns.CalculateProfit(entry.ahPrice, entry.fullCost, entry.outputCount)
+
+    local recipeCost = itemID and items.GetUnitPrice(itemID) or 0
+    entry.recipeItemName = itemName
+    entry.recipeCost = recipeCost > 0 and recipeCost or math.huge
+    entry.payback = math.huge
+    if recipeCost > 0 and entry.trueProfit > 0 and not entry.hasUnknownFullPrice then
+      entry.payback = math.ceil(recipeCost / entry.trueProfit)
+    end
+    table.insert(allEntries, entry)
+  end)
+  scanStats.priced = #allEntries
+end
+
 local function ApplyFilterAndSort()
   local db = ns.GetDB()
+  local excludedByProfit = false
   filteredEntries = {}
 
   for _, entry in ipairs(allEntries) do
-    local keep = true
-    if db.filterMode == "have" and not entry.hasAnyMat then
-      keep = false
-    elseif db.filterMode == "ready" and not entry.isReady then
-      keep = false
-    end
-
-    if keep and db.onlyTrueProfit and (entry.hasUnknownFullPrice or entry.trueProfit <= 0) then
-      keep = false
-    end
-
-    if keep then
+    local matches = (db.filterMode ~= "have" or entry.hasAnyMat)
+      and (db.filterMode ~= "ready" or entry.isReady)
+    local profitable = not entry.hasUnknownFullPrice and entry.trueProfit > 0
+    if matches and db.onlyTrueProfit and not profitable then
+      excludedByProfit = true
+    elseif matches then
       table.insert(filteredEntries, entry)
     end
   end
@@ -218,14 +204,7 @@ local function ApplyFilterAndSort()
       return va < vb
     end
   end)
-
-  local maxOffset = math.max(0, #filteredEntries - VISIBLE_ROWS)
-  if scrollOffset > maxOffset then
-    scrollOffset = maxOffset
-  end
-  if scrollOffset < 0 then
-    scrollOffset = 0
-  end
+  return excludedByProfit
 end
 
 local function ShowRowTooltip(row, entry)
@@ -317,7 +296,7 @@ local function UpdateHeaderHighlights()
   end
   local db = ns.GetDB()
   local arrow = db.sortDesc and " (v)" or " (^)"
-  local unlearned = IsUnlearnedMode()
+  local unlearned = db.filterMode == "unlearned"
 
   for _, col in ipairs(scannerFrame.headerButtons) do
     col.sortKey = unlearned and col.def.ukey or col.def.key
@@ -386,9 +365,6 @@ local function RenderRows()
       local warn = (entry.hasUnknownMissingPrice or entry.hasUnknownFullPrice) and " |cffffaa00(?)|r" or ""
       row.Name:SetText(entry.name .. badge .. warn)
 
-      row.CashProfit:SetText(ns.FormatSignedMoney(entry.cashProfit, GREEN_FONT_COLOR))
-      row.TrueProfit:SetText(ns.FormatSignedMoney(entry.trueProfit, WHITE_FONT_COLOR))
-
       if entry.recipeItemName then
         -- Not Learned columns: Recipe Cost | Profit/Craft | Payback
         if entry.recipeCost == math.huge then
@@ -402,12 +378,16 @@ local function RenderRows()
         else
           row.TrueProfit:SetText(string.format("%d crafts", entry.payback))
         end
-      elseif entry.hasUnknownMissingPrice and entry.missingCost == 0 then
-        row.Missing:SetText(ns.COST_COLOR .. "Unpriced" .. ns.COLOR_END)
-      elseif entry.isReady and entry.missingCost == 0 then
-        row.Missing:SetText(GREEN_FONT_COLOR:WrapTextInColorCode(ns.FormatMoney(0)))
       else
-        row.Missing:SetText(ns.COST_COLOR .. ns.FormatMoney(entry.missingCost) .. ns.COLOR_END)
+        row.CashProfit:SetText(ns.FormatSignedMoney(entry.cashProfit, GREEN_FONT_COLOR))
+        row.TrueProfit:SetText(ns.FormatSignedMoney(entry.trueProfit, WHITE_FONT_COLOR))
+        if entry.hasUnknownMissingPrice and entry.missingCost == 0 then
+          row.Missing:SetText(ns.COST_COLOR .. "Unpriced" .. ns.COLOR_END)
+        elseif entry.isReady and entry.missingCost == 0 then
+          row.Missing:SetText(GREEN_FONT_COLOR:WrapTextInColorCode(ns.FormatMoney(0)))
+        else
+          row.Missing:SetText(ns.COST_COLOR .. ns.FormatMoney(entry.missingCost) .. ns.COLOR_END)
+        end
       end
 
       if (scrollOffset + i) % 2 == 0 then
@@ -427,15 +407,34 @@ local function RenderRows()
       end
     end
   end
+end
 
-  if total == 0 then
-    if scanStats.priced == 0 and IsUnlearnedMode() then
+local function UpdateFooter(note)
+  if note then
+    scannerFrame.footerText:SetText(note)
+    return
+  end
+  local category = ns.GetDB().filterMode == "unlearned" and "not learned" or "learned"
+  scannerFrame.footerText:SetText(string.format(
+    "Showing %d recipes (%d priced / %d %s)  |  Updated %s  |  Click a recipe to select",
+    #filteredEntries, scanStats.priced, scanStats.scanned, category, scanStats.updatedAt
+  ))
+end
+
+local function RenderList()
+  local excludedByProfit = ApplyFilterAndSort()
+  RenderRows()
+  if #filteredEntries == 0 then
+    local mode = ns.GetDB().filterMode
+    if scanStats.priced == 0 and mode == "unlearned" then
       scannerFrame.emptyText:SetText("No AH prices yet for recipes you have not learned.\nOpen the Auction House and click 'Scan AH'.")
     elseif scanStats.priced == 0 then
       scannerFrame.emptyText:SetText("No Auctionator prices found for learned recipes.\nRun an Auctionator Scan at the Auction House first.")
-    elseif ns.GetDB().filterMode == "have" then
+    elseif excludedByProfit then
+      scannerFrame.emptyText:SetText("No matching recipes have a known positive profit.\nTurn off 'Profit > 0 only' to see them.")
+    elseif mode == "have" then
       scannerFrame.emptyText:SetText("No priced recipes match materials currently in your bags.\nClick 'All Recipes' to view every profitable craft.")
-    elseif ns.GetDB().filterMode == "ready" then
+    elseif mode == "ready" then
       scannerFrame.emptyText:SetText("No priced recipes have 100% of their materials in your bags right now.")
     else
       scannerFrame.emptyText:SetText("No recipes match the current filters.")
@@ -446,64 +445,37 @@ local function RenderRows()
   end
 
   scannerFrame.titleText:SetText("Best Crafts - " .. scanStats.profName)
-  if scanStats.statusNote then
-    scannerFrame.footerText:SetText(scanStats.statusNote)
-  else
-    scannerFrame.footerText:SetText(string.format(
-      "Showing %d recipes (%d priced / %d %s)  |  Updated %s  |  Click a recipe to select",
-      total, scanStats.priced, scanStats.scanned, IsUnlearnedMode() and "not learned" or "learned", scanStats.updatedAt
-    ))
+  if not liveScan then
+    UpdateFooter()
   end
-
   UpdateHeaderHighlights()
 end
 
 local function FullRescanAndRender()
-  scanStats.statusNote = nil
   ScanRecipes()
-  ApplyFilterAndSort()
-  RenderRows()
+  RenderList()
 end
 
 local function UpdateScanButtonLabel()
-  if not (scannerFrame and scannerFrame.scanBtn) then
-    return
-  end
-  if IsAuctionHouseOpen() then
-    scannerFrame.scanBtn:SetText("Scan AH")
-  else
-    scannerFrame.scanBtn:SetText("Refresh")
+  if scannerFrame then
+    scannerFrame.scanBtn:SetText(IsAuctionHouseOpen() and "Scan AH" or "Refresh")
   end
 end
 
 local function TriggerLiveAHScan()
-  liveScanRequestID = liveScanRequestID + 1
-  local requestID = liveScanRequestID
-
+  liveScan = nil
   if not IsAuctionHouseOpen() then
     FullRescanAndRender()
-    scanStats.statusNote = "Refreshed from cache (open the Auction House to scan live AH prices)"
-    RenderRows()
+    UpdateFooter("Refreshed from cache (open the Auction House to scan live AH prices)")
     return
   end
-
   if not (Auctionator and Auctionator.API and Auctionator.API.v1 and Auctionator.API.v1.MultiSearchExact) then
     FullRescanAndRender()
     return
   end
 
-  local T = C_TradeSkillUI
-  if not (T and T.GetAllRecipeIDs and T.GetRecipeInfo and T.GetRecipeSchematic) then
-    return
-  end
-
-  local db = ns.GetDB()
-  local ids = T.GetAllRecipeIDs()
-  if type(ids) ~= "table" then
-    return
-  end
-
-  local wantLearned = not IsUnlearnedMode()
+  local mode = ns.GetDB().filterMode
+  local items = { GetBagCount = CacheByItemID(ns.GetBagCount) }
   local recipeItemNames = {}
   local seenItemIDs = {}
   local itemsToLoad = {}
@@ -517,62 +489,51 @@ local function TriggerLiveAHScan()
     end
   end
 
-  for _, recipeID in ipairs(ids) do
-    local recipeInfo = T.GetRecipeInfo(recipeID)
-    if type(recipeInfo) == "table" and (recipeInfo.learned == true) == wantLearned then
-      if not wantLearned and recipeInfo.name then
-        table.insert(recipeItemNames, RecipeItemName(recipeInfo.name))
+  VisitRecipes(mode == "unlearned", function(_, info, schematic, itemName)
+    if itemName then
+      table.insert(recipeItemNames, itemName)
+    end
+    if not schematic then
+      return
+    end
+    -- Only these filters depend on bags. Never require a price to search for one.
+    if mode == "have" or mode == "ready" then
+      local cost = ns.CalculateCosts(schematic, nil, items, info.isEnchantingRecipe)
+      if not cost.hasAnyMat or (mode == "ready" and not cost.isReady) then
+        return
       end
-      local ok, recipeSchematic = pcall(T.GetRecipeSchematic, recipeID, false)
-      if ok and type(recipeSchematic) == "table" and recipeSchematic.reagentSlotSchematics and #recipeSchematic.reagentSlotSchematics > 0 then
-        local _, _, _, ownedUnits, totalUnits = ns.CalculateCosts(recipeSchematic, nil)
-        local include = true
-        if db.filterMode == "have" and ownedUnits <= 0 then
-          include = false
-        elseif db.filterMode == "ready" and (totalUnits <= 0 or ownedUnits < totalUnits) then
-          include = false
-        end
+    end
 
-        if include then
-          -- Output item
-          if recipeInfo.isEnchantingRecipe then
-            local enchantMap = Auctionator.CraftingInfo and Auctionator.CraftingInfo.EnchantSpellsToItems
-            local outID = enchantMap and enchantMap[recipeID] and enchantMap[recipeID][1]
-            AddItemID(outID)
-          elseif recipeSchematic.outputItemID then
-            AddItemID(recipeSchematic.outputItemID)
-          end
-
-          -- Basic reagents
-          for _, slot in ipairs(recipeSchematic.reagentSlotSchematics) do
-            local isBasic = (not (Enum and Enum.CraftingReagentType and Enum.CraftingReagentType.Basic))
-              or (slot.reagentType == Enum.CraftingReagentType.Basic)
-            if isBasic and slot.reagents then
-              for _, reagent in ipairs(slot.reagents) do
-                AddItemID(reagent.itemID)
-              end
-            end
-          end
+    if info.isEnchantingRecipe then
+      AddItemID(ns.GetRecipeOutput(info, schematic))
+    else
+      AddItemID(schematic.outputItemID)
+    end
+    for _, slot in ipairs(schematic.reagentSlotSchematics) do
+      if ns.IsBasicReagentSlot(slot) and slot.reagents then
+        for _, reagent in ipairs(slot.reagents) do
+          AddItemID(reagent.itemID)
         end
       end
     end
-  end
+  end)
 
-  if #itemsToLoad == 0 then
+  if #itemsToLoad == 0 and #recipeItemNames == 0 then
     FullRescanAndRender()
-    scanStats.statusNote = "No matching recipes to scan in current filter."
-    RenderRows()
+    UpdateFooter("No matching recipes to scan in current filter.")
     return
   end
 
-  scanStats.statusNote = string.format("|cff66d9efPreparing live AH scan for %d items...|r", #itemsToLoad)
-  RenderRows()
+  -- Identity also cancels pending item loads when a newer scan replaces this one.
+  local request = { phase = "loading" }
+  liveScan = request
 
-  continuableContainer:ContinueOnLoad(function()
-    if requestID ~= liveScanRequestID then
+  local function StartSearch()
+    if liveScan ~= request then
       return
     end
     if not IsAuctionHouseOpen() then
+      liveScan = nil
       FullRescanAndRender()
       return
     end
@@ -599,22 +560,32 @@ local function TriggerLiveAHScan()
     end
 
     if #searchNames == 0 then
+      liveScan = nil
       FullRescanAndRender()
       return
     end
 
     table.sort(searchNames)
-    scanStats.statusNote = string.format("|cff66d9efScanning %d items live on AH via Auctionator...|r", #searchNames)
-    RenderRows()
-
-    liveScanRunning = true
+    request.phase = "starting"
+    UpdateFooter(string.format("|cff66d9efScanning %d items live on AH via Auctionator...|r", #searchNames))
     local ok, err = pcall(Auctionator.API.v1.MultiSearchExact, "Best Crafts", searchNames)
     if not ok then
-      liveScanRunning = false
-      scanStats.statusNote = "|cffff6644AH scan failed: " .. tostring(err) .. "|r"
-      RenderRows()
+      liveScan = nil
+      UpdateFooter("|cffff6644AH scan failed: " .. tostring(err) .. "|r")
+    elseif not canTrackProgress then
+      liveScan = nil
+      UpdateFooter("Search sent to Auctionator.")
+    else
+      request.phase = "running"
     end
-  end)
+  end
+
+  if #itemsToLoad == 0 then
+    StartSearch()
+  else
+    UpdateFooter(string.format("|cff66d9efPreparing live AH scan for %d items...|r", #itemsToLoad))
+    continuableContainer:ContinueOnLoad(StartSearch)
+  end
 end
 
 local function CreateFilterButton(parent, label, mode, width)
@@ -625,13 +596,17 @@ local function CreateFilterButton(parent, label, mode, width)
   btn.Text:SetText(label)
   btn:SetScript("OnClick", function()
     local db = ns.GetDB()
-    if (mode == "unlearned") ~= (db.filterMode == "unlearned") then
+    local changeTab = (mode == "unlearned") ~= (db.filterMode == "unlearned")
+    if changeTab then
       db.sortKey = (mode == "unlearned") and "payback" or "cashProfit"
       db.sortDesc = (mode ~= "unlearned")
     end
     db.filterMode = mode
     scrollOffset = 0
-    FullRescanAndRender()
+    if changeTab or refreshPending then
+      ScanRecipes()
+    end
+    RenderList()
   end)
   return btn
 end
@@ -671,7 +646,7 @@ local function CreateScannerWindow()
     self.userMoved = true
   end)
   win:SetScript("OnHide", function()
-    liveScanRequestID = liveScanRequestID + 1
+    liveScan = nil
   end)
   SetFlatBackdrop(win, { 0.055, 0.065, 0.085, 0.97 }, { 0.25, 0.30, 0.36, 1 })
 
@@ -700,9 +675,7 @@ local function CreateScannerWindow()
   scanBtn:SetSize(82, 20)
   scanBtn:SetPoint("RIGHT", closeBtn, "LEFT", -6, 0)
   scanBtn:SetText(IsAuctionHouseOpen() and "Scan AH" or "Refresh")
-  scanBtn:SetScript("OnClick", function()
-    TriggerLiveAHScan()
-  end)
+  scanBtn:SetScript("OnClick", TriggerLiveAHScan)
   scanBtn:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
     if IsAuctionHouseOpen() then
@@ -758,8 +731,7 @@ local function CreateScannerWindow()
     local db = ns.GetDB()
     db.onlyTrueProfit = self:GetChecked() and true or false
     scrollOffset = 0
-    ApplyFilterAndSort()
-    RenderRows()
+    RenderList()
   end)
   win.trueProfitCheck = trueProfitCheck
 
@@ -804,8 +776,7 @@ local function CreateScannerWindow()
         db.sortDesc = not (key == "name" or key == "missingCost" or key == "recipeCost" or key == "payback")
       end
       scrollOffset = 0
-      ApplyFilterAndSort()
-      RenderRows()
+      RenderList()
     end)
 
     table.insert(win.headerButtons, hb)
@@ -925,18 +896,31 @@ end
 
 function ns.UpdateScannerAHState()
   UpdateScanButtonLabel()
-end
-
-function ns.RefreshScannerIfShown()
-  if scannerFrame and scannerFrame:IsShown() then
-    UpdateScanButtonLabel()
-    FullRescanAndRender()
+  if liveScan and not IsAuctionHouseOpen() then
+    liveScan = nil
+    UpdateFooter()
   end
 end
 
+-- Bag events, auction prices and newly identified recipes often arrive together.
+function ns.ScheduleScannerRefresh()
+  if refreshPending or not scannerFrame or not scannerFrame:IsShown() then
+    return
+  end
+  refreshPending = true
+  C_Timer.After(0.2, function()
+    if not refreshPending then
+      return
+    end
+    refreshPending = false
+    if scannerFrame:IsShown() then
+      ns.UpdateScannerAHState()
+      FullRescanAndRender()
+    end
+  end)
+end
+
 function ns.HideScannerWindow()
-  liveScanRequestID = liveScanRequestID + 1
-  liveScanRunning = false
   if scannerFrame and scannerFrame:IsShown() then
     scannerFrame:Hide()
   end
@@ -965,20 +949,15 @@ end
 
 -- Learn recipe item IDs from any AH browse result (our Scan AH or a manual search):
 -- the recipe API does not say which item teaches a recipe, so we match by item name.
-local mapRefreshPending = false
-local function MapRecipeItem(itemID)
-  local recipeID = recipeItemNameToID[C_Item.GetItemNameByID(itemID) or ""]
-  local db = ns.GetDB()
-  if not recipeID or db.recipeItems[recipeID] == itemID then
+local function MapRecipeItem(itemID, name)
+  local recipeID = recipeItemNameToID[name]
+  if not recipeID then
     return
   end
-  db.recipeItems[recipeID] = itemID
-  if not mapRefreshPending then
-    mapRefreshPending = true
-    C_Timer.After(0.5, function()
-      mapRefreshPending = false
-      ns.RefreshAll()
-    end)
+  local items = ns.GetDB().recipeItems
+  if items[recipeID] ~= itemID then
+    items[recipeID] = itemID
+    ns.ScheduleScannerRefresh()
   end
 end
 
@@ -988,12 +967,13 @@ local function CaptureRecipeItems(results)
   end
   for _, result in ipairs(results) do
     local itemID = result.itemKey and result.itemKey.itemID
-    if itemID and C_Item.GetItemNameByID(itemID) then
-      MapRecipeItem(itemID)
+    local name = itemID and C_Item.GetItemNameByID(itemID)
+    if name then
+      MapRecipeItem(itemID, name)
     elseif itemID then
       -- Name not cached yet: map it once the client has loaded the item
       Item:CreateFromItemID(itemID):ContinueOnItemLoad(function()
-        MapRecipeItem(itemID)
+        MapRecipeItem(itemID, C_Item.GetItemNameByID(itemID))
       end)
     end
   end
@@ -1012,21 +992,22 @@ end)
 
 -- Auctionator draws the scan progress in its Shopping tab, which our window covers,
 -- so mirror it in the footer while our Scan AH runs.
-local shoppingEvents = Auctionator.Shopping and Auctionator.Shopping.Tab and Auctionator.Shopping.Tab.Events
-if Auctionator.EventBus and shoppingEvents and shoppingEvents.SearchIncrementalUpdate and shoppingEvents.SearchEnd then
+if canTrackProgress then
   Auctionator.EventBus:Register({
     ReceiveEvent = function(_, eventName, _, total, current)
-      if not liveScanRunning then
+      if not liveScan or liveScan.phase == "loading" then
         return
       end
       if eventName == shoppingEvents.SearchEnd then
-        liveScanRunning = false
-        scanStats.statusNote = nil
+        -- MultiSearchExact can synchronously end the previous Shopping search
+        -- before the first progress update for our new one.
+        if liveScan.phase == "running" then
+          liveScan = nil
+          UpdateFooter()
+        end
       else
-        scanStats.statusNote = string.format("|cff66d9efScanning AH: item %d / %d...|r", current, total)
-      end
-      if scannerFrame and scannerFrame:IsShown() then
-        RenderRows()
+        liveScan.phase = "running"
+        UpdateFooter(string.format("|cff66d9efScanning AH: item %d / %d...|r", current, total))
       end
     end,
   }, { shoppingEvents.SearchIncrementalUpdate, shoppingEvents.SearchEnd })
