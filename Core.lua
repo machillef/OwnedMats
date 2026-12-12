@@ -64,131 +64,95 @@ function ns.GetUnitPrice(itemID)
   return vendorPrice or auctionPrice or 0
 end
 
-local function IsBasicReagentSlot(reagentSlotSchematic)
+function ns.IsBasicReagentSlot(slot)
   if Enum and Enum.CraftingReagentType and Enum.CraftingReagentType.Basic ~= nil then
-    return reagentSlotSchematic.reagentType == Enum.CraftingReagentType.Basic
+    return slot.reagentType == Enum.CraftingReagentType.Basic
   end
-  return reagentSlotSchematic.required ~= false
+  return slot.required ~= false
 end
 
-function ns.CalculateCosts(recipeSchematic, transaction)
-  local fullTotal = 0
-  local missingTotal = 0
-  local totalUnitsNeeded = 0
-  local totalUnitsOwned = 0
-  local hasUnknownMissingPrice = false
-  local hasUnknownFullPrice = false
-  local bagRemaining = {}
-  local breakdown = {}
+-- Each recipe starts with the same bag contents. Only its own slots compete for them.
+local function TakeFromBags(remaining, getBagCount, itemID, needed)
+  local have = remaining[itemID] or getBagCount(itemID)
+  local used = math.min(have, needed)
+  remaining[itemID] = have - used
+  return used
+end
 
-  local function ConsumeFromBags(itemID, needed)
-    if needed <= 0 then
-      return 0, 0
-    end
-    local have = bagRemaining[itemID]
-    if have == nil then
-      have = ns.GetBagCount(itemID)
-    end
-    local used = math.min(have, needed)
-    bagRemaining[itemID] = have - used
-    return needed - used, used
+local function AddCost(cost, itemID, needed, used, price)
+  cost.totalUnits = cost.totalUnits + needed
+  cost.ownedUnits = cost.ownedUnits + used
+  if not cost.breakdown then
+    return
   end
+  local missing = needed - used
+  cost.fullCost = cost.fullCost + needed * price
+  cost.missingCost = cost.missingCost + missing * price
+  if price == 0 then
+    cost.hasUnknownFullPrice = true
+    if missing > 0 then
+      cost.hasUnknownMissingPrice = true
+    end
+  end
+  if itemID then
+    table.insert(cost.breakdown, {
+      itemID = itemID, needed = needed, usedFromBags = used, missing = missing, unitPrice = price,
+    })
+  end
+end
 
-  for slotIndex, reagentSlotSchematic in ipairs(recipeSchematic.reagentSlotSchematics or {}) do
-    local reagents = reagentSlotSchematic.reagents
+-- Live search filters supply only GetBagCount. No prices or breakdown are
+-- needed to decide whether a recipe matches the current inventory.
+function ns.CalculateCosts(schematic, transaction, items)
+  items = items or ns
+  local remaining = {}
+  local cost = {
+    fullCost = 0, missingCost = 0, totalUnits = 0, ownedUnits = 0,
+    hasUnknownMissingPrice = false, hasUnknownFullPrice = false,
+    breakdown = items.GetUnitPrice and {},
+  }
+
+  for index, slot in ipairs(schematic.reagentSlotSchematics or {}) do
+    local reagents = slot.reagents
     if reagents and #reagents > 0 then
-      local selected = 0
-      local slotAllocations = transaction and transaction:GetAllocations(slotIndex)
-
-      if slotAllocations ~= nil then
-        selected = slotAllocations:Accumulate()
+      local needed = slot.quantityRequired or 0
+      local allocations = transaction and transaction:GetAllocations(index)
+      if allocations then
         for _, reagent in ipairs(reagents) do
-          local itemID = reagent.itemID
-          if itemID ~= nil then
-            local allocation = slotAllocations:FindAllocationByReagent(reagent)
-            local qty = allocation and allocation:GetQuantity() or 0
-            if qty > 0 then
-              local unitPrice = ns.GetUnitPrice(itemID)
-              local missing, used = ConsumeFromBags(itemID, qty)
-              fullTotal = fullTotal + qty * unitPrice
-              missingTotal = missingTotal + missing * unitPrice
-              totalUnitsNeeded = totalUnitsNeeded + qty
-              totalUnitsOwned = totalUnitsOwned + used
-              if unitPrice == 0 then
-                hasUnknownFullPrice = true
-                if missing > 0 then
-                  hasUnknownMissingPrice = true
-                end
-              end
-              table.insert(breakdown, {
-                itemID = itemID,
-                needed = qty,
-                usedFromBags = used,
-                missing = missing,
-                unitPrice = unitPrice,
-              })
-            end
+          local id = reagent.itemID
+          local allocation = id and allocations:FindAllocationByReagent(reagent)
+          local qty = allocation and allocation:GetQuantity() or 0
+          if qty > 0 then
+            local used = TakeFromBags(remaining, items.GetBagCount, id, qty)
+            AddCost(cost, id, qty, used, items.GetUnitPrice and items.GetUnitPrice(id))
           end
         end
+        needed = needed - allocations:Accumulate()
       end
 
-      if IsBasicReagentSlot(reagentSlotSchematic) and selected < (reagentSlotSchematic.quantityRequired or 0) then
-        local remainingNeeded = reagentSlotSchematic.quantityRequired - selected
-
-        -- Match Auctionator's full-cost choice (cheapest priced option in the slot)
-        local minUnitPrice = 0
-        local chosenItemID = nil
-        for _, entry in ipairs(reagents) do
-          if entry.itemID ~= nil then
-            local unitPrice = ns.GetUnitPrice(entry.itemID)
-            if chosenItemID == nil then
-              chosenItemID = entry.itemID
+      if needed > 0 and ns.IsBasicReagentSlot(slot) then
+        -- Use any owned quality in slot order, but buy at the cheapest known price.
+        local used, cheapest, chosen = 0, 0, nil
+        for _, reagent in ipairs(reagents) do
+          local id = reagent.itemID
+          if id then
+            if used < needed then
+              used = used + TakeFromBags(remaining, items.GetBagCount, id, needed - used)
             end
-            if unitPrice > 0 and (minUnitPrice == 0 or unitPrice < minUnitPrice) then
-              minUnitPrice = unitPrice
-              chosenItemID = entry.itemID
+            if items.GetUnitPrice then
+              local price = items.GetUnitPrice(id)
+              chosen = chosen or id
+              if price > 0 and (cheapest == 0 or price < cheapest) then
+                cheapest, chosen = price, id
+              end
             end
           end
         end
-        fullTotal = fullTotal + remainingNeeded * minUnitPrice
-
-        -- Subtract any matching reagents already sitting in bags
-        local stillMissing = remainingNeeded
-        local totalUsed = 0
-        for _, entry in ipairs(reagents) do
-          if stillMissing <= 0 then
-            break
-          end
-          if entry.itemID ~= nil then
-            local afterMissing, used = ConsumeFromBags(entry.itemID, stillMissing)
-            stillMissing = afterMissing
-            totalUsed = totalUsed + used
-          end
-        end
-
-        missingTotal = missingTotal + stillMissing * minUnitPrice
-        totalUnitsNeeded = totalUnitsNeeded + remainingNeeded
-        totalUnitsOwned = totalUnitsOwned + totalUsed
-        if minUnitPrice == 0 then
-          hasUnknownFullPrice = true
-          if stillMissing > 0 then
-            hasUnknownMissingPrice = true
-          end
-        end
-        if chosenItemID ~= nil then
-          table.insert(breakdown, {
-            itemID = chosenItemID,
-            needed = remainingNeeded,
-            usedFromBags = totalUsed,
-            missing = stillMissing,
-            unitPrice = minUnitPrice,
-          })
-        end
+        AddCost(cost, chosen, needed, used, cheapest)
       end
     end
   end
-
-  return missingTotal, fullTotal, breakdown, totalUnitsOwned, totalUnitsNeeded, hasUnknownMissingPrice, hasUnknownFullPrice
+  return cost
 end
 
 local function GetItemIDByReagentQuality(possibleItemIDs, wantedQuality, allQualities)
@@ -207,117 +171,97 @@ local function GetItemIDByReagentQuality(possibleItemIDs, wantedQuality, allQual
   return possibleItemIDs[1]
 end
 
-local function GetEnchantExtraCost()
-  local extraMissingCost = 0
-  local extraFullCost = 0
-  local vellumID = Auctionator.Constants and Auctionator.Constants.EnchantingVellumID
-  if vellumID then
-    local vellumPrice = Auctionator.API.v1.GetVendorPriceByItemID(CALLER_ID, vellumID) or 0
-    if vellumPrice > 0 then
-      extraFullCost = vellumPrice
-      if ns.GetBagCount(vellumID) < 1 then
-        extraMissingCost = vellumPrice
+-- Prefer the exact output link for a selected quality. Enchant scrolls are
+-- identified by Auctionator's spell map rather than the schematic output.
+function ns.GetRecipeOutput(info, schematic, transaction)
+  local T = C_TradeSkillUI
+  local id = info.recipeID
+  local operation, reagents, guid
+  if transaction and (not info.isEnchantingRecipe or schematic.hasCraftingOperationInfo) then
+    reagents = transaction:CreateCraftingReagentInfoTbl()
+    guid = transaction:GetAllocationItemGUID()
+    if T.GetCraftingOperationInfo then
+      local ok, result = pcall(T.GetCraftingOperationInfo, id, reagents, guid, transaction:IsApplyingConcentration())
+      if ok then
+        operation = result
       end
     end
   end
-  return extraMissingCost, extraFullCost
+
+  if info.isEnchantingRecipe then
+    local map = Auctionator.CraftingInfo and Auctionator.CraftingInfo.EnchantSpellsToItems
+    local outputs = map and map[id]
+    if outputs and operation and T.GetQualitiesForRecipe then
+      return GetItemIDByReagentQuality(outputs, operation.guaranteedCraftingQualityID, T.GetQualitiesForRecipe(id))
+    end
+    return outputs and outputs[1]
+  end
+
+  local quality = operation and info.qualityIDs and info.qualityIDs[operation.craftingQuality]
+  local outputs = T.GetRecipeQualityItemIDs and T.GetRecipeQualityItemIDs(id)
+  if (not outputs or #outputs == 1) and T.GetRecipeOutputItemData then
+    local ok, data
+    if transaction then
+      ok, data = pcall(T.GetRecipeOutputItemData, id, reagents, guid, quality)
+    else
+      ok, data = pcall(T.GetRecipeOutputItemData, id)
+    end
+    if ok and data and data.hyperlink then
+      return data.hyperlink
+    end
+  elseif outputs and quality and T.GetQualitiesForRecipe then
+    local qualities = T.GetQualitiesForRecipe(id)
+    local index = qualities and tIndexOf(qualities, quality)
+    if index and outputs[index] then
+      local _, link = C_Item.GetItemInfo(outputs[index])
+      return link or schematic.outputItemID
+    end
+  end
+  return schematic.outputItemID
 end
 
-function ns.GetOutputAHInfo(recipeInfo, recipeSchematic, transaction)
-  local recipeID = recipeInfo.recipeID
+function ns.GetPriceAge(output)
+  local api = Auctionator.API.v1
+  local read = type(output) == "string" and api.GetAuctionAgeByItemLink or api.GetAuctionAgeByItemID
+  return read(CALLER_ID, output)
+end
 
-  if recipeInfo.isEnchantingRecipe then
-    local enchantMap = Auctionator.CraftingInfo and Auctionator.CraftingInfo.EnchantSpellsToItems
-    local possibleOutputItemIDs = (enchantMap and enchantMap[recipeID]) or {}
-    local itemID
+-- The scanner supplies per-pass lookups and only lists priced outputs. The
+-- selected recipe still needs a material cost when its output has no price.
+function ns.EvaluateRecipe(info, schematic, transaction, items)
+  local api = Auctionator.API.v1
+  local output = ns.GetRecipeOutput(info, schematic, transaction)
+  local price
+  if output then
+    local read = type(output) == "string" and api.GetAuctionPriceByItemLink or api.GetAuctionPriceByItemID
+    price = read(CALLER_ID, output) or 0
+  end
+  if items and (not price or price <= 0) then
+    return
+  end
 
-    if recipeSchematic.hasCraftingOperationInfo and C_TradeSkillUI.GetCraftingOperationInfo and transaction then
-      local ok, operationInfo = pcall(
-        C_TradeSkillUI.GetCraftingOperationInfo,
-        recipeID,
-        transaction:CreateCraftingReagentInfoTbl(),
-        transaction:GetAllocationItemGUID(),
-        transaction:IsApplyingConcentration()
-      )
-      if ok and operationInfo ~= nil and C_TradeSkillUI.GetQualitiesForRecipe then
-        itemID = GetItemIDByReagentQuality(
-          possibleOutputItemIDs,
-          operationInfo.guaranteedCraftingQualityID,
-          C_TradeSkillUI.GetQualitiesForRecipe(recipeID)
-        )
+  local cost = ns.CalculateCosts(schematic, transaction, items)
+  cost.output = output
+  cost.ahPrice = price
+  cost.outputCount = schematic.quantityMin or 1
+  cost.hasAnyMat = cost.ownedUnits > 0
+  cost.isReady = cost.totalUnits > 0 and cost.ownedUnits >= cost.totalUnits
+
+  local vellum = Auctionator.Constants and Auctionator.Constants.EnchantingVellumID
+  if info.isEnchantingRecipe and output and vellum then
+    local vendor = items and items.vellumPrice or api.GetVendorPriceByItemID(CALLER_ID, vellum) or 0
+    if items then
+      items.vellumPrice = vendor
+    end
+    if vendor > 0 then
+      cost.fullCost = cost.fullCost + vendor
+      if (items or ns).GetBagCount(vellum) < 1 then
+        cost.missingCost = cost.missingCost + vendor
+        cost.isReady = false
       end
     end
-
-    if itemID == nil then
-      itemID = possibleOutputItemIDs[1]
-    end
-
-    if itemID == nil then
-      return nil
-    end
-
-    local currentAH = Auctionator.API.v1.GetAuctionPriceByItemID(CALLER_ID, itemID) or 0
-    local age = Auctionator.API.v1.GetAuctionAgeByItemID(CALLER_ID, itemID)
-    local exact = Auctionator.API.v1.IsAuctionDataExactByItemID(CALLER_ID, itemID)
-    local extraMissingCost, extraFullCost = GetEnchantExtraCost()
-
-    return currentAH, age, currentAH ~= 0, exact, extraMissingCost, extraFullCost
   end
-
-  local qualityOverride
-  if C_TradeSkillUI.GetCraftingOperationInfo and transaction then
-    local ok, operationInfo = pcall(
-      C_TradeSkillUI.GetCraftingOperationInfo,
-      recipeID,
-      transaction:CreateCraftingReagentInfoTbl(),
-      transaction:GetAllocationItemGUID(),
-      transaction:IsApplyingConcentration()
-    )
-    if ok and operationInfo and recipeInfo.qualityIDs then
-      qualityOverride = recipeInfo.qualityIDs[operationInfo.craftingQuality]
-    end
-  end
-
-  local qualitiesItemIDs = C_TradeSkillUI.GetRecipeQualityItemIDs and C_TradeSkillUI.GetRecipeQualityItemIDs(recipeID)
-  local recipeLink
-
-  if (not qualitiesItemIDs or #qualitiesItemIDs == 1) and C_TradeSkillUI.GetRecipeOutputItemData then
-    local ok, outputData
-    if transaction then
-      ok, outputData = pcall(
-        C_TradeSkillUI.GetRecipeOutputItemData,
-        recipeID,
-        transaction:CreateCraftingReagentInfoTbl(),
-        transaction:GetAllocationItemGUID(),
-        qualityOverride
-      )
-    else
-      ok, outputData = pcall(C_TradeSkillUI.GetRecipeOutputItemData, recipeID)
-    end
-    if ok and outputData then
-      recipeLink = outputData.hyperlink
-    end
-  elseif qualitiesItemIDs and C_TradeSkillUI.GetQualitiesForRecipe then
-    local qualityIDs = C_TradeSkillUI.GetQualitiesForRecipe(recipeID)
-    local idx = qualityIDs and tIndexOf(qualityIDs, qualityOverride)
-    if idx and qualitiesItemIDs[idx] then
-      recipeLink = select(2, C_Item.GetItemInfo(qualitiesItemIDs[idx]))
-    end
-  end
-
-  if recipeLink ~= nil then
-    local currentAH = Auctionator.API.v1.GetAuctionPriceByItemLink(CALLER_ID, recipeLink) or 0
-    local age = Auctionator.API.v1.GetAuctionAgeByItemLink(CALLER_ID, recipeLink)
-    local exact = Auctionator.API.v1.IsAuctionDataExactByItemLink(CALLER_ID, recipeLink)
-    return currentAH, age, currentAH ~= 0, exact, 0, 0
-  elseif recipeSchematic.outputItemID ~= nil then
-    local currentAH = Auctionator.API.v1.GetAuctionPriceByItemID(CALLER_ID, recipeSchematic.outputItemID) or 0
-    local age = Auctionator.API.v1.GetAuctionAgeByItemID(CALLER_ID, recipeSchematic.outputItemID)
-    local exact = Auctionator.API.v1.IsAuctionDataExactByItemID(CALLER_ID, recipeSchematic.outputItemID)
-    return currentAH, age, currentAH ~= 0, exact, 0, 0
-  end
-
-  return nil
+  return cost
 end
 
 function ns.CalculateProfit(currentAH, toCraft, count)
@@ -410,7 +354,7 @@ function ns.UpdateDisplay()
   end
 
   local transaction = schematicForm.GetTransaction and schematicForm:GetTransaction() or nil
-  local missingCost, fullCost, _, totalUnitsOwned, totalUnitsNeeded, hasUnknownMissingPrice = ns.CalculateCosts(recipeSchematic, transaction)
+  local cost = ns.EvaluateRecipe(recipeInfo, recipeSchematic, transaction)
 
   local lines = {}
   local showCost = true
@@ -424,42 +368,38 @@ function ns.UpdateDisplay()
     end
   end
 
-  local currentAH, age, anyPrice, exact, extraMissingCost, extraFullCost = ns.GetOutputAHInfo(recipeInfo, recipeSchematic, transaction)
-  local effectiveMissingCost = missingCost + (extraMissingCost or 0)
-  local allInBags = (not hasUnknownMissingPrice)
-    and totalUnitsNeeded > 0
-    and totalUnitsOwned >= totalUnitsNeeded
-    and (extraMissingCost or 0) == 0
-
   if showCost then
     local costText
-    if hasUnknownMissingPrice then
-      if effectiveMissingCost == 0 then
+    if cost.hasUnknownMissingPrice then
+      if cost.missingCost == 0 then
         costText = ns.COST_COLOR .. "Unavailable (unpriced mat)" .. ns.COLOR_END
       else
-        costText = ns.COST_COLOR .. ns.FormatMoney(effectiveMissingCost) .. " (+ unpriced)" .. ns.COLOR_END
+        costText = ns.COST_COLOR .. ns.FormatMoney(cost.missingCost) .. " (+ unpriced)" .. ns.COLOR_END
       end
-    elseif allInBags then
+    elseif cost.isReady then
       costText = GREEN_FONT_COLOR:WrapTextInColorCode(ns.FormatMoney(0) .. " (All in bags)")
     else
-      costText = ns.COST_COLOR .. ns.FormatMoney(effectiveMissingCost) .. ns.COLOR_END
+      costText = ns.COST_COLOR .. ns.FormatMoney(cost.missingCost) .. ns.COLOR_END
     end
     table.insert(lines, ns.LABEL_COLOR .. "Price of missing mats:" .. ns.COLOR_END .. " " .. costText)
   end
 
-  if showProfit and currentAH ~= nil then
-    if not anyPrice then
+  if showProfit and cost.ahPrice ~= nil then
+    if cost.ahPrice == 0 then
       table.insert(lines, ns.LABEL_COLOR .. "Cash Profit:" .. ns.COLOR_END .. " " .. ns.COST_COLOR .. "Auction price unavailable" .. ns.COLOR_END)
-    elseif hasUnknownMissingPrice then
+    elseif cost.hasUnknownMissingPrice then
       table.insert(lines, ns.LABEL_COLOR .. "Cash Profit:" .. ns.COLOR_END .. " " .. ns.COST_COLOR .. "Incomplete (unpriced mat)" .. ns.COLOR_END)
     else
-      local count = (schematicForm.recipeSchematic and schematicForm.recipeSchematic.quantityMin) or recipeSchematic.quantityMin or 1
-      local profit = ns.CalculateProfit(currentAH, effectiveMissingCost, count)
+      local count = (schematicForm.recipeSchematic and schematicForm.recipeSchematic.quantityMin) or cost.outputCount
+      local profit = ns.CalculateProfit(cost.ahPrice, cost.missingCost, count)
       local profitText = ns.FormatSignedMoney(profit, GREEN_FONT_COLOR)
 
       local warning = ""
       if Auctionator.CraftingInfo and Auctionator.CraftingInfo.GetProfitWarning then
-        warning = Auctionator.CraftingInfo.GetProfitWarning(profit, age, anyPrice, exact) or ""
+        local api = Auctionator.API.v1
+        local isExact = type(cost.output) == "string" and api.IsAuctionDataExactByItemLink or api.IsAuctionDataExactByItemID
+        local exact = isExact(CALLER_ID, cost.output)
+        warning = Auctionator.CraftingInfo.GetProfitWarning(profit, ns.GetPriceAge(cost.output), true, exact) or ""
       end
 
       table.insert(lines, ns.LABEL_COLOR .. "Cash Profit:" .. ns.COLOR_END .. " " .. profitText .. warning)
@@ -488,20 +428,9 @@ local function HookAuctionatorFrameIfPresent()
   end
 end
 
-local refreshPending = false
 function ns.RefreshAll()
   ns.UpdateDisplay()
-  if ns.RefreshScannerIfShown then
-    if not refreshPending then
-      refreshPending = true
-      C_Timer.After(0.2, function()
-        refreshPending = false
-        if ns.RefreshScannerIfShown then
-          ns.RefreshScannerIfShown()
-        end
-      end)
-    end
-  end
+  ns.ScheduleScannerRefresh()
 end
 
 local function InitializeProfessionsUI()
@@ -663,9 +592,9 @@ SlashCmdList["OWNEDMATS"] = function(msg)
     local recipeLevel = schematicForm.GetCurrentRecipeLevel and schematicForm:GetCurrentRecipeLevel() or nil
     local recipeSchematic = C_TradeSkillUI.GetRecipeSchematic(recipeInfo.recipeID, false, recipeLevel)
     local transaction = schematicForm.GetTransaction and schematicForm:GetTransaction() or nil
-    local missingCost, fullCost, breakdown = ns.CalculateCosts(recipeSchematic, transaction)
-    print(string.format("|cff66d9efOwnedMats:|r %s (Full: %s, Missing: %s)", recipeInfo.name or "?", ns.FormatMoney(fullCost), ns.FormatMoney(missingCost)))
-    for _, entry in ipairs(breakdown) do
+    local cost = ns.CalculateCosts(recipeSchematic, transaction)
+    print(string.format("|cff66d9efOwnedMats:|r %s (Full: %s, Missing: %s)", recipeInfo.name or "?", ns.FormatMoney(cost.fullCost), ns.FormatMoney(cost.missingCost)))
+    for _, entry in ipairs(cost.breakdown) do
       local itemName = (C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(entry.itemID)) or tostring(entry.itemID)
       print(string.format("  - %s: need %d, in bags %d, missing %d @ %s", itemName, entry.needed, entry.usedFromBags, entry.missing, ns.FormatMoney(entry.unitPrice)))
     end
