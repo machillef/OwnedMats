@@ -6,8 +6,9 @@ reviews:
   high_level_summary: true
   poem: false
   review_status: true
+  # Advisory: CodeRabbit reviews a PR only when asked.
   auto_review:
-    enabled: true
+    enabled: false
     drafts: false
   path_instructions:
     - path: "**/*.lua"
